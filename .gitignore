@@ -1,0 +1,48 @@
+
+.env
+
+# CITADEL Git Ignore Rules
+# Node
+node_modules/
+dist/
+coverage/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Java and Maven
+target/
+*.class
+
+# IDE
+.idea/
+.vscode/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Operating system
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local backups
+*.backup
+*.bak
+*.tmp
+
+# Runtime intelligence history
+intelligence/approval_history.json
+intelligence/automation_history.json
+intelligence/recovery_engine/recovery_history.json
