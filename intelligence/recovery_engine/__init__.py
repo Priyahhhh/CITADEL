@@ -1,35 +1,36 @@
-import subprocess
+﻿import subprocess
 import time
 import json
 import os
 
 from monitoring.prometheus_client import get_service_health
 
-PROJECT_PATH = r"C:\Citadel"
+NAMESPACE = "citadel"
 
 HISTORY_FILE = os.path.join(
     os.path.dirname(__file__),
     "recovery_history.json"
 )
 
-ALLOWED_SERVICES = {
-    "user-service",
-    "product-service",
-    "order-service",
-    "payment-service",
-    "api-gateway"
+BASELINE_REPLICAS = {
+    "user-service": 1,
+    "product-service": 1,
+    "order-service": 1,
+    "payment-service": 1,
+    "api-gateway": 1
 }
+
+ALLOWED_SERVICES = set(BASELINE_REPLICAS)
 
 COOLDOWN_SECONDS = 60
 MAX_ATTEMPTS = 3
-
 
 def load_recovery_history():
     if not os.path.exists(HISTORY_FILE):
         return {}
 
     try:
-        with open(HISTORY_FILE, "r") as file:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as file:
             data = json.load(file)
 
         if not isinstance(data, dict):
@@ -42,7 +43,6 @@ def load_recovery_history():
             f"Recovery history could not be loaded safely: {error}"
         )
 
-
 recovery_history = load_recovery_history()
 
 last_recovery_time = {}
@@ -53,15 +53,44 @@ for service, attempts in recovery_history.items():
             item["time"] for item in attempts
         )
 
-
 def save_recovery_history():
     temp_file = HISTORY_FILE + ".tmp"
 
-    with open(temp_file, "w") as file:
+    with open(temp_file, "w", encoding="utf-8") as file:
         json.dump(recovery_history, file, indent=4)
 
     os.replace(temp_file, HISTORY_FILE)
 
+def run_kubectl(args, timeout=15):
+    return subprocess.run(
+        ["kubectl"] + args,
+        capture_output=True,
+        text=True,
+        timeout=timeout
+    )
+
+def get_deployment(service):
+    result = run_kubectl([
+        "get", "deployment", service,
+        "-n", NAMESPACE,
+        "-o", "json"
+    ])
+
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip())
+
+    return json.loads(result.stdout)
+
+def record_attempt(service, timestamp, status):
+    attempts = recovery_history.setdefault(service, [])
+
+    attempts.append({
+        "time": timestamp,
+        "status": status
+    })
+
+    last_recovery_time[service] = timestamp
+    save_recovery_history()
 
 def recover_service(service, execute=False):
 
@@ -75,7 +104,8 @@ def recover_service(service, execute=False):
         return {
             "status": "SIMULATION",
             "service": service,
-            "message": "Recovery prepared. No container restarted."
+            "namespace": NAMESPACE,
+            "message": "No deployment restarted."
         }
 
     current_time = time.time()
@@ -97,70 +127,117 @@ def recover_service(service, execute=False):
             "message": "Please wait before another recovery attempt"
         }
 
-    last_recovery_time[service] = current_time
-
     try:
-        result = subprocess.run(
-            ["docker", "compose", "restart", service],
-            cwd=PROJECT_PATH,
-            capture_output=True,
-            text=True,
-            timeout=60
-        )
+        deployment = get_deployment(service)
 
-        attempts.append({
-            "time": current_time,
-            "status": "SUCCESS" if result.returncode == 0 else "FAILED"
-        })
+        desired = deployment.get("spec", {}).get("replicas", 1)
+        baseline = BASELINE_REPLICAS[service]
 
-        recovery_history[service] = attempts
-        save_recovery_history()
+        if desired == 0:
+            action = run_kubectl([
+                "scale",
+                f"deployment/{service}",
+                f"--replicas={baseline}",
+                "-n", NAMESPACE
+            ])
+            action_message = "Restored deployment to baseline replicas."
+        else:
+            action = run_kubectl([
+                "rollout",
+                "restart",
+                f"deployment/{service}",
+                "-n", NAMESPACE
+            ])
+            action_message = "Deployment restart requested."
 
-        if result.returncode != 0:
+        if action.returncode != 0:
+            record_attempt(service, current_time, "FAILED")
             return {
                 "status": "RECOVERY_FAILED",
                 "service": service,
-                "message": result.stderr.strip()
+                "message": action.stderr.strip()
             }
 
-        deadline = time.time() + 30
+        deadline = time.time() + 120
 
         while time.time() < deadline:
-            services = get_service_health()
 
-            status = next(
-                (
-                    item["status"]
-                    for item in services
-                    if item["service"] == service
-                ),
-                "UNKNOWN"
+            rollout = run_kubectl([
+                "rollout", "status",
+                f"deployment/{service}",
+                "-n", NAMESPACE,
+                "--timeout=5s"
+            ], timeout=10)
+
+            deployment = get_deployment(service)
+
+            spec = deployment.get("spec", {})
+            status = deployment.get("status", {})
+
+            desired = spec.get("replicas", 0)
+            available = status.get("availableReplicas", 0)
+            updated = status.get("updatedReplicas", 0)
+
+            kubernetes_healthy = (
+                rollout.returncode == 0
+                and desired >= baseline
+                and available >= baseline
+                and updated >= baseline
             )
 
-            if status == "UP":
+            if kubernetes_healthy:
+                health = get_service_health()
+
+                item = next(
+                    (
+                        x for x in health
+                        if x.get("service") == service
+                    ),
+                    None
+                )
+
+                if item and item.get("status") == "UP":
+                    record_attempt(service, current_time, "SUCCESS")
+
+                    return {
+                        "status": "RECOVERY_VERIFIED",
+                        "service": service,
+                        "message": action_message +
+                                   " Kubernetes and Prometheus health verified."
+                    }
+
+                record_attempt(
+                    service,
+                    current_time,
+                    "SUCCESS_MONITORING_WARNING"
+                )
+
                 return {
-                    "status": "RECOVERY_VERIFIED",
+                    "status": "KUBERNETES_RECOVERED_MONITORING_UNAVAILABLE",
                     "service": service,
-                    "message": "Service restarted and health verified"
+                    "message": "Kubernetes deployment is healthy, but Prometheus could not verify the service. Check its port-forward and scrape target."
                 }
 
-            time.sleep(3)
+            time.sleep(5)
+
+        record_attempt(service, current_time, "FAILED")
 
         return {
-            "status": "RECOVERY_UNVERIFIED",
+            "status": "RECOVERY_FAILED",
             "service": service,
-            "message": "Service did not become healthy within 30 seconds"
+            "message": "Kubernetes deployment did not become ready within 120 seconds."
         }
 
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as error:
+    except (
+        subprocess.TimeoutExpired,
+        FileNotFoundError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError
+    ) as error:
 
-        attempts.append({
-            "time": current_time,
-            "status": "FAILED"
-        })
-
-        recovery_history[service] = attempts
-        save_recovery_history()
+        record_attempt(service, current_time, "FAILED")
 
         return {
             "status": "RECOVERY_FAILED",

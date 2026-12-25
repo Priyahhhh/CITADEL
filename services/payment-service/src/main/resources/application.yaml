@@ -1,11 +1,11 @@
-﻿spring:
+spring:
   application:
     name: payment-service
 
   datasource:
     url: jdbc:postgresql://localhost:5432/citadel_payment_db
     username: postgres
-    password: "${POSTGRES_PASSWORD:postgres}"
+    password: "${POSTGRES_PASSWORD}"
     driver-class-name: org.postgresql.Driver
 
   jpa:

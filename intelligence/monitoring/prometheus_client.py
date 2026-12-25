@@ -1,6 +1,6 @@
 import requests
 
-PROMETHEUS_URL = "http://localhost:9090"
+PROMETHEUS_URL = "http://127.0.0.1:9090"
 
 
 def get_service_health():
